@@ -1,0 +1,114 @@
+name: Build EffectDeck Dual Studio unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - EffectDeck-Dual-Studio-Phase2.zip
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      ET_STRICT: 1
+      XCODEGEN_VERSION: 2.46.0
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify and unpack the exact Phase 2 source upgrade
+        run: |
+          set -euo pipefail
+          test -f EffectDeck-Dual-Studio-Phase2.zip || { echo "::error::Upload EffectDeck-Dual-Studio-Phase2.zip to repository root first"; exit 1; }
+          echo "092b85afe1062996ade4e385fe4197391dd229ae115b70bc48d0987f1096facc  EffectDeck-Dual-Studio-Phase2.zip" | shasum -a 256 -c -
+          unzip -q EffectDeck-Dual-Studio-Phase2.zip -d "$RUNNER_TEMP/upgrade"
+      - name: Check required Xcode and iOS SDK
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_27.0.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+          fi
+          xcodebuild -version
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          case "$sdk" in 27.*) ;; *) echo "::error::iOS 27 SDK required; found $sdk"; exit 1 ;; esac
+      - name: Checkout the verified upstream revision
+        run: |
+          set -euo pipefail
+          git clone --no-checkout https://github.com/satomasahiro2005/EffectDeck.git upstream
+          git -C upstream checkout --detach ea40d0331a15a22be7cc6d1c77f2ea755fbab165
+          git -C upstream submodule update --init --filter=blob:none Vendor/effetune
+          git -C upstream/Vendor/effetune fetch --tags --filter=blob:none origin
+          git -C upstream submodule update --init --depth 1 Vendor/ysfx
+      - name: Apply and check source upgrade
+        run: |
+          set -euo pipefail
+          u="$RUNNER_TEMP/upgrade/EffectDeckPhase2"
+          python3 "$u/apply_upgrade.py" "$PWD/upstream" --check
+          python3 "$u/apply_upgrade.py" "$PWD/upstream"
+          git -C upstream diff --check
+          bash "$u/test_core.sh"
+          bash "$u/test_pro.sh"
+      - name: Install pinned XcodeGen
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/xcodegen/bin/xcodegen"
+          echo "XCODEGEN=$RUNNER_TEMP/xcodegen/bin/xcodegen" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Generate Xcode project
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          bash Scripts/setup.sh
+          test -d EffeTuneLive.xcodeproj
+      - name: Compile device application without signing
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          xcodebuild -project EffeTuneLive.xcodeproj -scheme EffeTuneLive \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/xcodebuild.log"
+      - name: Package and validate unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/EffectDeck.app"
+          test -d "$app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
+          test -f "$app/$executable"
+          file "$app/$executable" | grep -E 'Mach-O.*arm64'
+          xcrun vtool -show-build "$app/$executable" | grep -i 'platform IOS'
+          test -d "$app/Extensions" || test -d "$app/PlugIns"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/output"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/EffectDeck.app"
+          cp upstream/LICENSE "$RUNNER_TEMP/ipa/Payload/EffectDeck.app/Upstream-LICENSE.txt"
+          cp "$RUNNER_TEMP/upgrade/EffectDeckPhase2/LICENSE" "$RUNNER_TEMP/ipa/Payload/EffectDeck.app/DualStudio-LICENSE.txt"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/output/EffectDeck-Dual-Studio-V2-unsigned.ipa" Payload)
+          unzip -tq output/EffectDeck-Dual-Studio-V2-unsigned.ipa
+          shasum -a 256 output/*.ipa > output/SHA256.txt
+          echo 'Unsigned device IPA built. Independent hardware routing remains unverified; the Media Device Extension requires appropriate Apple entitlements.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EffectDeck-Dual-Studio-V2-unsigned
+          path: output/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: build-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
